@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>以图搜图 · YOLO + DINOv3 + zvec</title>
+<style>
+  :root {
+    --bg: #0f1216; --panel: #171b21; --line: #262c34; --fg: #e6e9ee;
+    --muted: #8b94a3; --accent: #4f8cff; --accent2: #35c28f;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.5 -apple-system, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+         background: var(--bg); color: var(--fg); }
+  header { padding: 18px 24px; border-bottom: 1px solid var(--line); display: flex;
+           align-items: baseline; gap: 14px; flex-wrap: wrap; }
+  header h1 { font-size: 18px; margin: 0; }
+  header .tag { color: var(--muted); font-size: 13px; }
+  .tag b { color: var(--accent); font-weight: 600; }
+  main { display: grid; grid-template-columns: 320px 1fr; gap: 20px; padding: 20px 24px 40px; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; }
+  .panel h2 { font-size: 13px; letter-spacing: .04em; color: var(--muted); margin: 0 0 12px;
+              text-transform: uppercase; font-weight: 600; }
+  #drop { border: 1.5px dashed #39424e; border-radius: 10px; padding: 26px 12px; text-align: center;
+          color: var(--muted); cursor: pointer; transition: .15s; }
+  #drop.hover, #drop:hover { border-color: var(--accent); color: var(--fg); background: #1b2230; }
+  #drop img { max-width: 100%; max-height: 200px; border-radius: 8px; display: block; margin: 0 auto; }
+  .row { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
+  .row label { color: var(--muted); }
+  input[type=number] { width: 70px; background: #0c0f13; border: 1px solid var(--line);
+                       color: var(--fg); border-radius: 6px; padding: 4px 8px; }
+  button { background: var(--accent); color: #fff; border: 0; border-radius: 8px;
+           padding: 8px 14px; font-size: 14px; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: wait; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
+  .card { background: #12161b; border: 1px solid var(--line); border-radius: 10px; overflow: hidden;
+          cursor: default; position: relative; }
+  .card img { width: 100%; height: 130px; object-fit: cover; display: block; }
+  .card .meta { padding: 7px 9px; font-size: 12px; display: flex; justify-content: space-between;
+                gap: 6px; }
+  .card .meta .cls { color: var(--accent2); white-space: nowrap; overflow: hidden;
+                     text-overflow: ellipsis; }
+  .card .meta .sc { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .card .bar { position: absolute; top: 6px; right: 6px; background: rgba(0,0,0,.6);
+               border-radius: 6px; padding: 1px 7px; font-size: 11px; color: #fff; }
+  .lib { display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 8px;
+         max-height: 420px; overflow-y: auto; }
+  .lib .item { position: relative; cursor: pointer; border-radius: 8px; overflow: hidden;
+               border: 2px solid transparent; }
+  .lib .item:hover { border-color: var(--accent); }
+  .lib img { width: 100%; height: 70px; object-fit: cover; display: block; }
+  .lib .n { position: absolute; bottom: 2px; right: 4px; font-size: 11px; color: #fff;
+            text-shadow: 0 1px 2px #000; }
+  .status { color: var(--muted); font-size: 13px; margin: 0 0 12px; min-height: 20px; }
+  .status.err { color: #ff6b6b; }
+  .empty { color: #8b94a3; text-align: center; padding: 40px 0; }
+  .buildrow { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; align-items: center; }
+  .buildrow input[type=text] { flex: 1; min-width: 140px; background: #0c0f13; border: 1px solid var(--line);
+                               color: var(--fg); border-radius: 6px; padding: 6px 8px; font-size: 13px; }
+  .buildrow label { color: var(--muted); font-size: 13px; display: flex; align-items: center; gap: 4px; }
+  #buildstatus { color: var(--muted); font-size: 12px; margin-top: 6px; min-height: 16px; }
+  #buildstatus.err { color: #ff6b6b; }
+</style>
+</head>
+<body>
+<header>
+  <h1>以图搜图</h1>
+  <span class="tag">YOLO 检测裁图 · <b>DINOv3</b> 特征 · <b>zvec</b> 向量检索</span>
+  <span class="tag" id="stats"></span>
+</header>
+<main>
+  <section class="panel">
+    <h2>查询</h2>
+    <div id="drop">点击或拖入图片<br /><small>也可以在下方图库里点一张图</small></div>
+    <div class="row">
+      <label>Top-K</label>
+      <input type="number" id="topk" value="12" min="1" max="100" />
+      <button id="go">搜索</button>
+    </div>
+    <h2 style="margin-top:20px">建库</h2>
+    <div class="buildrow">
+      <button id="upload-add" title="选择一张或多张图片，追加进检索库">上传图片入库</button>
+      <span class="tag" id="uploadhint">支持多选</span>
+    </div>
+    <div class="buildrow">
+      <input type="text" id="buildpath" placeholder="图片目录，留空=样例库" />
+      <label><input type="checkbox" id="append" /> 追加</label>
+      <button id="build">按目录建库</button>
+    </div>
+    <div id="buildstatus"></div>
+    <input type="file" id="buildfiles" accept="image/*" multiple hidden />
+    <h2 style="margin-top:20px">库内图片 <span id="libcount" class="tag"></span></h2>
+    <div class="lib" id="lib"></div>
+  </section>
+  <section class="panel">
+    <h2>结果</h2>
+    <p class="status" id="status">选择或上传一张查询图开始。</p>
+    <div class="grid" id="results"></div>
+  </section>
+</main>
+<input type="file" id="file" accept="image/*" hidden />
+<script>
+const $ = s => document.querySelector(s);
+let queryFile = null, queryImageId = null;
+
+function setStatus(text, isErr) {
+  const el = $("#status");
+  el.textContent = text;
+  el.classList.toggle("err", !!isErr);
+}
+
+function showQueryPreview(src) {
+  $("#drop").innerHTML = `<img src="${src}" alt="query" />`;
+}
+
+async function loadLib() {
+  const r = await fetch("/api/images?limit=300");
+  const d = await r.json();
+  $("#stats").textContent = `库：${d.total} 张图片 · 特征维度 ${d.dim ?? "?"}`;
+  $("#libcount").textContent = `(${d.items.length})`;
+  const lib = $("#lib");
+  lib.innerHTML = "";
+  for (const it of d.items) {
+    const el = document.createElement("div");
+    el.className = "item";
+    el.title = `${it.name}（${it.num_objects} 个目标）`;
+    el.innerHTML = `<img src="${it.thumb_url}" loading="lazy" alt="${it.name}" />
+                    <span class="n">${it.num_objects}</span>`;
+    el.onclick = () => runById(it.image_id, it.thumb_url);
+    lib.appendChild(el);
+  }
+}
+
+async function runQuery() {
+  if (queryFile) return runUpload(queryFile);
+  if (queryImageId) return runById(queryImageId);
+  setStatus("请先上传图片或从图库中选一张。", true);
+}
+
+function renderResults(results) {
+  const grid = $("#results");
+  grid.innerHTML = "";
+  if (!results.length) {
+    grid.innerHTML = `<div class="empty">没有结果</div>`;
+    return;
+  }
+  results.forEach((r, i) => {
+    const card = document.createElement("div");
+    card.className = "card";
+    const sim = (r.best_sim ?? 0).toFixed(3);
+    card.innerHTML = `
+      <span class="bar">#${i + 1}</span>
+      <img src="${r.crop_url || r.thumb_url}" title="${r.thumb_url}" loading="lazy" />
+      <div class="meta">
+        <span class="cls" title="${r.image_id}">${r.class_name || "-"}</span>
+        <span class="sc">sim ${sim}</span>
+      </div>`;
+    grid.appendChild(card);
+  });
+}
+
+async function runUpload(file) {
+  const topk = $("#topk").value || 12;
+  const fd = new FormData();
+  fd.append("file", file);
+  setStatus("检索中…");
+  $("#go").disabled = true;
+  try {
+    const r = await fetch(`/api/search?topk=${topk}`, { method: "POST", body: fd });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || r.statusText);
+    renderResults(d.results);
+    setStatus(`完成：返回 ${d.results.length} 张相似图片（查询特征维度 ${d.dim}）。`);
+  } catch (e) {
+    setStatus("检索失败：" + e.message, true);
+  } finally {
+    $("#go").disabled = false;
+  }
+}
+
+async function runById(imageId, thumbUrl) {
+  const topk = $("#topk").value || 12;
+  queryFile = null;
+  queryImageId = imageId;
+  showQueryPreview(thumbUrl);
+  setStatus(`按库内图片 ${imageId} 检索（排除自身）…`);
+  $("#go").disabled = true;
+  try {
+    const r = await fetch(`/api/similar/${imageId}?topk=${topk}`);
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || r.statusText);
+    renderResults(d.results);
+    setStatus(`完成：返回 ${d.results.length} 张相似图片。`);
+  } catch (e) {
+    setStatus("检索失败：" + e.message, true);
+  } finally {
+    $("#go").disabled = false;
+  }
+}
+
+const drop = $("#drop"), fileInput = $("#file");
+drop.onclick = () => fileInput.click();
+drop.ondragover = e => { e.preventDefault(); drop.classList.add("hover"); };
+drop.ondragleave = () => drop.classList.remove("hover");
+drop.ondrop = e => {
+  e.preventDefault(); drop.classList.remove("hover");
+  handleFile(e.dataTransfer.files[0]);
+};
+fileInput.onchange = () => handleFile(fileInput.files[0]);
+
+function handleFile(file) {
+  if (!file) return;
+  queryFile = file;
+  queryImageId = null;
+  showQueryPreview(URL.createObjectURL(file));
+  runUpload(file);
+}
+
+$("#go").onclick = runQuery;
+
+// ---- 建库 ----
+let pollTimer = null;
+function setBuildStatus(text, isErr) {
+  const el = $("#buildstatus");
+  el.textContent = text;
+  el.classList.toggle("err", !!isErr);
+}
+// 上传图片追加进库
+const buildFiles = $("#buildfiles");
+$("#upload-add").onclick = () => buildFiles.click();
+buildFiles.onchange = async () => {
+  const files = Array.from(buildFiles.files || []);
+  buildFiles.value = "";
+  if (!files.length) return;
+  const fd = new FormData();
+  for (const f of files) fd.append("files", f);
+  $("#upload-add").disabled = true;
+  setBuildStatus(`上传 ${files.length} 张图片…`);
+  try {
+    const r = await fetch("/api/upload", { method: "POST", body: fd });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || r.statusText);
+    setBuildStatus(`已上传 ${d.count} 张，正在入库…`);
+    pollBuild();
+  } catch (e) {
+    setBuildStatus("上传失败：" + e.message, true);
+    $("#upload-add").disabled = false;
+  }
+};
+
+$("#build").onclick = async () => {
+  const path = $("#buildpath").value.trim();
+  const append = $("#append").checked;
+  $("#build").disabled = true;
+  setBuildStatus("提交中…");
+  try {
+    const r = await fetch("/api/build", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ images: path ? [path] : [], append })
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || r.statusText);
+    setBuildStatus("建库中…");
+    pollBuild();
+  } catch (e) {
+    setBuildStatus("建库失败：" + e.message, true);
+    $("#build").disabled = false;
+  }
+};
+function pollBuild() {
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(async () => {
+    try {
+      const st = await (await fetch("/api/build/status")).json();
+      if (st.state === "running") {
+        setBuildStatus(`建库中… ${st.done}/${st.total || "?"} 张，${st.vectors} 个向量，${st.elapsed_s}s`);
+        pollBuild();
+      } else if (st.state === "done") {
+        const s = st.summary || {};
+        const extra = s.skipped ? `，跳过 ${s.skipped} 张与库内重复的图片` : "";
+        setBuildStatus(`完成：${s.images} 张图片 / ${s.objects} 个向量${extra}，用时 ${s.elapsed_s}s`);
+        $("#build").disabled = false;
+        $("#upload-add").disabled = false;
+        loadLib();
+      } else if (st.state === "error") {
+        setBuildStatus("建库失败：" + (st.error || "未知错误"), true);
+        $("#build").disabled = false;
+        $("#upload-add").disabled = false;
+      } else {
+        $("#build").disabled = false;
+        $("#upload-add").disabled = false;
+      }
+    } catch (e) {
+      setBuildStatus("查询进度失败：" + e.message, true);
+      $("#build").disabled = false;
+    }
+  }, 800);
+}
+
+loadLib();
+</script>
+</body>
+</html>
