@@ -3,6 +3,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"image"
@@ -54,6 +55,11 @@ func cmdBuild(cfg config.Config, args []string) {
 		})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "建库失败:", err)
+		if errors.Is(err, store.ErrBuilding) {
+			fmt.Fprintln(os.Stderr, "  提示：命令行建库需要独占写打开；imgsrch-web 正在查询时无法同时建库。")
+			fmt.Fprintln(os.Stderr, "        可在网页左侧「建库」里建库（与查询共享同一打开，建库期间查询照常可用），")
+			fmt.Fprintln(os.Stderr, "        或先停止 imgsrch-web 再运行命令行建库。")
+		}
 		os.Exit(1)
 	}
 	b, _ := json.Marshal(sum)
@@ -107,21 +113,29 @@ func cmdSearch(cfg config.Config, args []string) {
 	}
 }
 
+// cmdInfo 查看库信息。Web 服务持有库时不等锁、不让健康检查失败：
+// 图片数始终来自 manifest，向量数在库可打开时给出，否则标记为 null。
 func cmdInfo(cfg config.Config) {
-	rd, err := store.Open(cfg)
-	if err != nil {
-		fail(err)
-	}
-	defer rd.Close()
-	n, err := rd.Count()
-	if err != nil {
-		fail(err)
-	}
-	b, _ := json.MarshalIndent(map[string]any{
+	m := buildpipe.LoadManifest()
+	out := map[string]any{
 		"zvec_path": config.ZvecPath(),
-		"docs":      n,
-		"images":    len(buildpipe.LoadManifest()),
-	}, "", "  ")
+		"docs":      nil,
+		"images":    len(m),
+	}
+	rd, err := store.TryOpen(cfg)
+	if err == nil {
+		if n, cerr := rd.Count(); cerr == nil {
+			out["docs"] = n
+		}
+		rd.Close()
+	}
+	if _, e := os.Stat(config.ManifestPath()); os.IsNotExist(e) && len(m) == 0 {
+		b, _ := json.MarshalIndent(out, "", "  ")
+		fmt.Println(string(b))
+		fmt.Fprintln(os.Stderr, "错误: 向量库不存在，请先建库（imgsrch build）")
+		os.Exit(1)
+	}
+	b, _ := json.MarshalIndent(out, "", "  ")
 	fmt.Println(string(b))
 }
 

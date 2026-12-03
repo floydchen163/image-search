@@ -20,20 +20,20 @@ type QueryVec struct {
 
 // Result 图片级结果。
 type Result struct {
-	ImageID   string    `json:"image_id"`
-	Score     float64   `json:"score"`      // 融合加权总分（仅供展示，topk 过小时会偏低）
-	BestSim   float64   `json:"best_sim"`   // 最高相似度，结果排序依据
-	ClassName string    `json:"class_name"`
-	ThumbPath string    `json:"thumb_path"`
-	CropPath  string    `json:"crop_path"`
+	ImageID   string     `json:"image_id"`
+	Score     float64    `json:"score"`    // 融合加权总分（仅供展示，topk 过小时会偏低）
+	BestSim   float64    `json:"best_sim"` // 最高相似度，结果排序依据
+	ClassName string     `json:"class_name"`
+	ThumbPath string     `json:"thumb_path"`
+	CropPath  string     `json:"crop_path"`
 	Box       [4]float64 `json:"box"`
-	NHits     int       `json:"n_hits"`
+	NHits     int        `json:"n_hits"`
 }
 
 // Searcher 检索器（只读）。
 type Searcher struct {
-	cfg  config.Config
-	rd   *store.Reader
+	cfg config.Config
+	rd  *store.Reader
 }
 
 func NewSearcher(cfg config.Config) (*Searcher, error) {

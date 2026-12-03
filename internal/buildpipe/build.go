@@ -134,7 +134,13 @@ func Run(cfg config.Config, opt Options, progress Progress) (Summary, error) {
 		abs, _ := filepath.Abs(p)
 		items = append(items, Item{SrcPath: abs, IDKey: abs, SrcName: filepath.Base(p)})
 	}
-	return process(cfg, opt.Append, items, manifestByDigest(LoadManifest()), started, progress)
+	// 清空重建（append=false）不能拿旧 manifest 的指纹去跳过：否则会把全部旧图当成
+	// 「已在库内」跳过，重建出一个空库。只有同批内部的重复才跳过。
+	known := manifestByDigest(LoadManifest())
+	if !opt.Append {
+		known = make(map[[32]byte]Manifest)
+	}
+	return process(cfg, opt.Append, items, known, started, progress)
 }
 
 // ProcessUploads 把上传图片落盘并加入库。
@@ -239,6 +245,9 @@ func parseDigest(s string) [32]byte {
 // process 对一组图片完成检测/提特征/写库/写 manifest。
 // 同一张图（内容指纹相同，无论文件名/路径/来源）只检测/提特征/入库一次：
 // 批内重复与库内已有的图片都跳过，不重复存储特征。
+//
+// 库写端与检索端共享同一 zvec 打开（同进程内查询不受影响）；append=false 时
+// 库在旁路重建，失败自动回滚旧库，成功（Commit）后查询自动切到新库。
 func process(cfg config.Config, appendMode bool, items []Item, known map[[32]byte]Manifest, started time.Time, progress Progress) (Summary, error) {
 	if err := infer.EnsureEnv(cfg.OrtLib); err != nil {
 		return Summary{}, err
@@ -249,17 +258,12 @@ func process(cfg config.Config, appendMode bool, items []Item, known map[[32]byt
 	if err := os.MkdirAll(config.CropsDir(), 0o755); err != nil {
 		return Summary{}, err
 	}
-	var w *store.Writer
-	var err error
-	if appendMode {
-		w, err = store.OpenWriter(cfg)
-	} else {
-		w, err = store.Create(cfg)
-	}
+	w, err := store.BuildWriter(cfg, appendMode)
 	if err != nil {
 		return Summary{}, err
 	}
-	defer w.Close()
+	defer w.Close() // 未 Commit 的重建在此回滚
+	rebuilder, isRebuild := w.(*store.Rebuilder)
 
 	var manifest []Manifest
 	if appendMode {
@@ -268,6 +272,12 @@ func process(cfg config.Config, appendMode bool, items []Item, known map[[32]byt
 	var skipped []string
 	newEntries := make([]Manifest, 0, len(items)) // 本次新写入的条目
 	t0 := time.Now()
+	fail := func(err error) (Summary, error) {
+		if isRebuild {
+			w.Close() // 回滚旧库（manifest 未改动，旧库保持完整）
+		}
+		return Summary{}, err
+	}
 	for idx, it := range items {
 		// 磁盘图片先按原始字节算指纹（上传图在建 item 时已算好）。
 		if it.Digest == [32]byte{} {
@@ -283,7 +293,7 @@ func process(cfg config.Config, appendMode bool, items []Item, known map[[32]byt
 		}
 		out, err := processOne(cfg, w, it, appendMode)
 		if err != nil {
-			return Summary{}, err
+			return fail(err)
 		}
 		if out.skipped {
 			continue
@@ -311,12 +321,29 @@ func process(cfg config.Config, appendMode bool, items []Item, known map[[32]byt
 		seen[e.ImageID] = true
 		merged = append(merged, e)
 	}
-	manifest = append(merged, newEntries...)
-	if err := w.Flush(); err != nil {
-		return Summary{}, err
+	if isRebuild {
+		// 重建：manifest 只保留本次写入的图片；旧图缩略图/裁图保留（后面可能被再建库复用）。
+		merged = nil
 	}
-	if err := saveManifest(manifest); err != nil {
-		return Summary{}, err
+	manifest = append(merged, newEntries...)
+
+	// 先把 manifest 原子写到临时文件（未替换），再落库、最后替换 manifest：
+	// 任何一步失败都不会出现「manifest 指向不存在的向量」。
+	// 重建由 store.Rebuilder.Commit 统一完成「manifest 就位 + 集合换名」。
+	if err := saveManifestTemp(manifest); err != nil {
+		return fail(err)
+	}
+	if isRebuild {
+		if err := rebuilder.Commit(); err != nil {
+			return Summary{}, fmt.Errorf("建库落盘失败: %w", err)
+		}
+	} else {
+		if err := w.Commit(); err != nil {
+			return Summary{}, err
+		}
+		if err := commitManifestTemp(); err != nil {
+			return Summary{}, err
+		}
 	}
 	totalInLib := 0
 	for _, m := range manifest {
@@ -337,7 +364,7 @@ type outcome struct {
 }
 
 // processOne 处理单张图：检测、提特征、写库。appendMode 时同 ID 旧文档先删再写。
-func processOne(cfg config.Config, w *store.Writer, it Item, appendMode bool) (outcome, error) {
+func processOne(cfg config.Config, w store.WriteHandle, it Item, appendMode bool) (outcome, error) {
 	rgb, err := vision.LoadRGB(it.SrcPath)
 	if err != nil {
 		fmt.Printf("  ! 跳过无法读取的图片 %s: %v\n", it.SrcPath, err)
@@ -422,15 +449,35 @@ func processOne(cfg config.Config, w *store.Writer, it Item, appendMode bool) (o
 	}, nil
 }
 
-func saveManifest(m []Manifest) error {
-	if err := os.MkdirAll(filepath.Dir(config.ManifestPath()), 0o755); err != nil {
-		return err
-	}
+// saveManifestTemp 把 manifest 原子写到 <manifest>.tmp 并 fsync（不替换正式文件）。
+func saveManifestTemp(m []Manifest) error {
 	b, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(config.ManifestPath(), b, 0o644)
+	path := config.ManifestPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	f, err := os.Create(path + ".tmp")
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// commitManifestTemp 用临时文件替换正式 manifest（rename 原子）。
+func commitManifestTemp() error {
+	path := config.ManifestPath()
+	return os.Rename(path+".tmp", path)
 }
 
 // LoadManifest 读取 manifest（不存在返回空）。

@@ -37,7 +37,7 @@ func ROOT() string {
 	return wd
 }
 
-func DataDir() string      { return getenv("IMGSRCH_GO_DATA", filepath.Join(ROOT(), "data")) }
+func DataDir() string { return getenv("IMGSRCH_GO_DATA", filepath.Join(ROOT(), "data")) }
 func ModelsDir() string {
 	if v := os.Getenv("IMGSRCH_GO_MODELS"); v != "" {
 		return v

@@ -35,7 +35,15 @@
   button:disabled { opacity: .5; cursor: wait; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
   .card { background: #12161b; border: 1px solid var(--line); border-radius: 10px; overflow: hidden;
-          cursor: default; position: relative; }
+          cursor: pointer; position: relative; display: block; color: inherit; text-decoration: none; }
+  .card.no-orig { cursor: default; }
+  .card .orig { position: absolute; top: 6px; left: 6px; background: rgba(0,0,0,.6); border-radius: 6px;
+                padding: 1px 7px; font-size: 11px; color: #fff; opacity: 0; transition: .15s; }
+  .card:hover .orig { opacity: 1; }
+  .lib .origlink { position: absolute; top: 2px; left: 3px; font-size: 11px; color: #fff;
+                   background: rgba(0,0,0,.65); border-radius: 5px; padding: 0 5px;
+                   text-decoration: none; opacity: 0; transition: .15s; }
+  .lib .item:hover .origlink { opacity: 1; }
   .card img { width: 100%; height: 130px; object-fit: cover; display: block; }
   .card .meta { padding: 7px 9px; font-size: 12px; display: flex; justify-content: space-between;
                 gap: 6px; }
@@ -110,7 +118,10 @@ function setStatus(text, isErr) {
   el.classList.toggle("err", !!isErr);
 }
 
+// 选择框里的查询预览。src 为空时保持当前预览不动：
+// runQuery 复用已选图片（runById 不带缩略图地址）时不能把它清成破图。
 function showQueryPreview(src) {
+  if (!src) return;
   $("#drop").innerHTML = `<img src="${src}" alt="query" />`;
 }
 
@@ -124,9 +135,13 @@ async function loadLib() {
   for (const it of d.items) {
     const el = document.createElement("div");
     el.className = "item";
-    el.title = `${it.name}（${it.num_objects} 个目标）`;
+    el.title = `${it.name}（${it.num_objects} 个目标）：点击按此图检索`;
+    const orig = it.orig_url
+      ? `<a class="origlink" href="${it.orig_url}" target="_blank" rel="noopener"
+            title="打开原图" onclick="event.stopPropagation()">原图</a>`
+      : "";
     el.innerHTML = `<img src="${it.thumb_url}" loading="lazy" alt="${it.name}" />
-                    <span class="n">${it.num_objects}</span>`;
+                    <span class="n">${it.num_objects}</span>${orig}`;
     el.onclick = () => runById(it.image_id, it.thumb_url);
     lib.appendChild(el);
   }
@@ -146,16 +161,27 @@ function renderResults(results) {
     return;
   }
   results.forEach((r, i) => {
-    const card = document.createElement("div");
-    card.className = "card";
     const sim = (r.best_sim ?? 0).toFixed(3);
+    const hasOrig = !!r.orig_url;
+    const card = document.createElement(hasOrig ? "a" : "div");
+    card.className = "card" + (hasOrig ? "" : " no-orig");
     card.innerHTML = `
       <span class="bar">#${i + 1}</span>
-      <img src="${r.crop_url || r.thumb_url}" title="${r.thumb_url}" loading="lazy" />
+      ${hasOrig ? `<span class="orig">原图</span>` : ""}
+      <img src="${r.thumb_url}" alt="${r.image_id}" loading="lazy" />
       <div class="meta">
         <span class="cls" title="${r.image_id}">${r.class_name || "-"}</span>
         <span class="sc">sim ${sim}</span>
       </div>`;
+    if (hasOrig) {
+      card.href = r.orig_url;
+      card.target = "_blank";
+      card.rel = "noopener";
+      card.title = `点击查看原图（${r.image_id}）`;
+    } else {
+      card.title = `${r.image_id}（原图不在网页可访问范围）`;
+      card.onclick = () => setStatus("这张图的原图不在网页可访问范围（manifest 中没有可用路径）。", true);
+    }
     grid.appendChild(card);
   });
 }
@@ -171,7 +197,7 @@ async function runUpload(file) {
     const d = await r.json();
     if (!r.ok) throw new Error(d.detail || r.statusText);
     renderResults(d.results);
-    setStatus(`完成：返回 ${d.results.length} 张相似图片（查询特征维度 ${d.dim}）。`);
+    setStatus(`完成：返回 ${d.results.length} 张相似图片（查询特征维度 ${d.dim}，点击缩略图查看原图）。`);
   } catch (e) {
     setStatus("检索失败：" + e.message, true);
   } finally {
@@ -191,7 +217,7 @@ async function runById(imageId, thumbUrl) {
     const d = await r.json();
     if (!r.ok) throw new Error(d.detail || r.statusText);
     renderResults(d.results);
-    setStatus(`完成：返回 ${d.results.length} 张相似图片。`);
+    setStatus(`完成：返回 ${d.results.length} 张相似图片（点击缩略图查看原图）。`);
   } catch (e) {
     setStatus("检索失败：" + e.message, true);
   } finally {
@@ -279,7 +305,8 @@ function pollBuild() {
       } else if (st.state === "done") {
         const s = st.summary || {};
         const extra = s.skipped ? `，跳过 ${s.skipped} 张与库内重复的图片` : "";
-        setBuildStatus(`完成：${s.images} 张图片 / ${s.objects} 个向量${extra}，用时 ${s.elapsed_s}s`);
+        const note = append ? "" : "（整体重建已完成，旧库已替换；期间查询用的是旧库）";
+        setBuildStatus(`完成：${s.images} 张图片 / ${s.objects} 个向量${extra}，用时 ${s.elapsed_s}s${note}`);
         $("#build").disabled = false;
         $("#upload-add").disabled = false;
         loadLib();
